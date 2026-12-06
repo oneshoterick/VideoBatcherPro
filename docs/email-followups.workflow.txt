@@ -1,0 +1,100 @@
+name: VideoBatcher email checks
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check eligibility and setup without sending emails
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+
+concurrency:
+  group: videobatcher-email-checks
+  cancel-in-progress: false
+
+jobs:
+  check-due-emails:
+    # No runner is started for other repos, private repos, or a disabled timer.
+    # Manual checks are allowed before enabling the hourly schedule.
+    if: >-
+      github.repository == 'oneshoterick/VideoBatcherPro' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      (github.event_name == 'workflow_dispatch' ||
+       vars.VIDEOBATCHER_EMAIL_SCHEDULER_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      EMAIL_CHECK_URL: https://videobatcher.com/api/internal/trial-emails/tick
+      DRY_RUN: ${{ github.event_name != 'schedule' && inputs.dry_run && 'true' || 'false' }}
+    steps:
+      # No checkout, third-party action, desktop build, or artifact upload.
+      - name: Ask the website to check due emails
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect)
+          try:
+              request_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+              request_token = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+              parsed = urllib.parse.urlsplit(request_url)
+              if (parsed.scheme != "https" or not parsed.hostname
+                      or not parsed.hostname.endswith(".actions.githubusercontent.com")):
+                  raise ValueError("Unexpected GitHub identity endpoint")
+              separator = "&" if "?" in request_url else "?"
+              request_url += separator + urllib.parse.urlencode({
+                  "audience": "videobatcher-email-scheduler"})
+              identity_request = urllib.request.Request(
+                  request_url, headers={"Authorization": "Bearer " + request_token})
+              with opener.open(identity_request, timeout=15) as response:
+                  token = json.load(response)["value"]
+              if not isinstance(token, str) or len(token) > 16_384:
+                  raise ValueError("Invalid identity response")
+              target = os.environ["EMAIL_CHECK_URL"]
+              if target != "https://videobatcher.com/api/internal/trial-emails/tick":
+                  raise ValueError("Unexpected email endpoint")
+              dry_run = os.environ.get("DRY_RUN") == "true"
+              if dry_run:
+                  target += "?dry_run=1"
+              check_request = urllib.request.Request(
+                  target, data=b"", method="POST",
+                  headers={"Authorization": "Bearer " + token,
+                           "User-Agent": "VideoBatcher-Email-Scheduler/1"})
+              with opener.open(check_request, timeout=210) as response:
+                  result = json.load(response)
+              if not isinstance(result, dict):
+                  raise ValueError("Unexpected website response")
+              if dry_run and result.get("dry_run") is not True:
+                  raise ValueError("Preflight did not finish; retry after any active check")
+              if not dry_run and "accepted" not in result and not result.get("busy"):
+                  raise ValueError("Unexpected website result")
+              print(json.dumps({"ok": True, "dry_run": dry_run,
+                                "accepted": result.get("accepted", 0),
+                                "busy": bool(result.get("busy", False)),
+                                "paused_or_capacity_limited":
+                                    bool(result.get("paused_or_capacity_limited", False))}))
+          except urllib.error.HTTPError as error:
+              print("Email check failed (HTTP %s). No response body or credentials logged." %
+                    error.code, file=sys.stderr)
+              sys.exit(1)
+          except Exception:
+              print("Email check failed. Check website readiness and GitHub identity settings.",
+                    file=sys.stderr)
+              sys.exit(1)
+          PY
